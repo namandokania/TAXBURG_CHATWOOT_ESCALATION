@@ -1,27 +1,25 @@
-```javascript
 import express from "express";
 import crypto from "crypto";
 
 const app = express();
-
 const PORT = process.env.PORT || 3000;
+
 const CHATWOOT_WEBHOOK_SECRET = process.env.CHATWOOT_WEBHOOK_SECRET;
 
 // ============================================================
-// CONFIGURATION
+// SLA CONFIGURATION
 // ============================================================
 
 const WORK_START_HOUR = 11; // 11:00 AM
 const WORK_END_HOUR = 19;   // 7:00 PM
 const SLA_WORKING_HOURS = 4;
 
-// Pending escalation cases.
-// IMPORTANT: This is intentionally in-memory for the pilot.
-// We will move this to persistent storage before production.
+// Pilot-only in-memory storage.
+// This will later be replaced by persistent database storage.
 const pendingCases = new Map();
 
 // ============================================================
-// EXPRESS RAW BODY + JSON
+// EXPRESS CONFIGURATION
 // ============================================================
 
 app.use(
@@ -33,7 +31,7 @@ app.use(
 );
 
 // ============================================================
-// HEALTH
+// HEALTH / STATUS
 // ============================================================
 
 app.get("/", (req, res) => {
@@ -51,7 +49,7 @@ app.get("/health", (req, res) => {
 });
 
 // ============================================================
-// CHATWOOT SIGNATURE VERIFICATION
+// CHATWOOT WEBHOOK SIGNATURE VERIFICATION
 // ============================================================
 
 function verifyChatwootSignature(req) {
@@ -73,11 +71,10 @@ function verifyChatwootSignature(req) {
     return false;
   }
 
-  // Reject requests older/newer than 5 minutes.
   const nowSeconds = Math.floor(Date.now() / 1000);
 
+  // Reject requests older/newer than 5 minutes
   if (Math.abs(nowSeconds - timestampSeconds) > 300) {
-    console.error("Rejected webhook: invalid timestamp");
     return false;
   }
 
@@ -105,27 +102,31 @@ function verifyChatwootSignature(req) {
 }
 
 // ============================================================
-// WORKING-HOUR SLA CALCULATION
+// WORKING HOURS
 // ============================================================
 
 function isWorkingTime(date) {
   const hour = date.getHours();
 
-  return hour >= WORK_START_HOUR && hour < WORK_END_HOUR;
+  return (
+    hour >= WORK_START_HOUR &&
+    hour < WORK_END_HOUR
+  );
 }
 
+// Move a timestamp into the next working period.
 function moveToNextWorkingPeriod(date) {
   const result = new Date(date);
 
   const hour = result.getHours();
 
-  // Before working hours → today at 11 AM
+  // Before 11 AM → today at 11 AM
   if (hour < WORK_START_HOUR) {
     result.setHours(WORK_START_HOUR, 0, 0, 0);
     return result;
   }
 
-  // At/after 7 PM → next day at 11 AM
+  // At or after 7 PM → next day at 11 AM
   if (hour >= WORK_END_HOUR) {
     result.setDate(result.getDate() + 1);
     result.setHours(WORK_START_HOUR, 0, 0, 0);
@@ -135,6 +136,10 @@ function moveToNextWorkingPeriod(date) {
   return result;
 }
 
+// ============================================================
+// WORKING-HOUR SLA CALCULATION
+// ============================================================
+
 function calculateWorkingDeadline(startDate, workingHours) {
   let current = new Date(startDate);
 
@@ -142,39 +147,62 @@ function calculateWorkingDeadline(startDate, workingHours) {
     workingHours * 60 * 60 * 1000;
 
   while (remainingMilliseconds > 0) {
-    // Move into working hours if currently outside them.
+
+    // If outside working hours, jump to next working period.
     if (!isWorkingTime(current)) {
       current = moveToNextWorkingPeriod(current);
       continue;
     }
 
+    // End of today's working period
     const endOfWorkingDay = new Date(current);
-    endOfWorkingDay.setHours(WORK_END_HOUR, 0, 0, 0);
+
+    endOfWorkingDay.setHours(
+      WORK_END_HOUR,
+      0,
+      0,
+      0
+    );
 
     const availableToday =
-      endOfWorkingDay.getTime() - current.getTime();
+      endOfWorkingDay.getTime() -
+      current.getTime();
 
+    // SLA finishes today
     if (remainingMilliseconds <= availableToday) {
       current = new Date(
-        current.getTime() + remainingMilliseconds
+        current.getTime() +
+        remainingMilliseconds
       );
 
       remainingMilliseconds = 0;
-    } else {
-      remainingMilliseconds -= availableToday;
 
-      // Move to next working day.
-      current = new Date(endOfWorkingDay);
-      current.setDate(current.getDate() + 1);
-      current.setHours(WORK_START_HOUR, 0, 0, 0);
+      break;
     }
+
+    // Consume today's remaining working time.
+    remainingMilliseconds -= availableToday;
+
+    // Move to next working day at 11 AM.
+    current = new Date(endOfWorkingDay);
+
+    current.setDate(
+      current.getDate() + 1
+    );
+
+    current.setHours(
+      WORK_START_HOUR,
+      0,
+      0,
+      0
+    );
   }
 
   return current;
 }
 
 // ============================================================
-// CASE MANAGEMENT
+// CREATE SLA CASE
 // ============================================================
 
 function createPendingCase({
@@ -182,7 +210,8 @@ function createPendingCase({
   messageId,
   content,
   createdAt,
-  contactName
+  contactName,
+  attachments
 }) {
   const startTime = new Date(createdAt);
 
@@ -196,218 +225,364 @@ function createPendingCase({
     messageId,
     content,
     contactName,
+    attachments: attachments || [],
+
     createdAt: startTime.toISOString(),
+
     deadline: deadline.toISOString(),
+
     status: "pending",
-    createdAtSystem: new Date().toISOString()
+
+    createdAtSystem:
+      new Date().toISOString()
   };
 
-  pendingCases.set(String(conversationId), caseData);
+  const key = String(conversationId);
 
-  console.log("\n----------------------------------------");
-  console.log("NEW SLA CASE");
-  console.log("----------------------------------------");
+  pendingCases.set(key, caseData);
+
+  console.log("");
+  console.log("========== NEW SLA CASE ==========");
   console.log("Conversation:", conversationId);
-  console.log("Message:", messageId);
-  console.log("Client:", contactName || "Unknown");
-  console.log("Received:", startTime.toISOString());
-  console.log("SLA deadline:", deadline.toISOString());
-  console.log("Status: PENDING");
-  console.log("----------------------------------------\n");
+  console.log("Message ID:", messageId);
+  console.log("Contact:", contactName || "Unknown");
+  console.log("Created:", caseData.createdAt);
+  console.log("Deadline:", caseData.deadline);
+  console.log(
+    "Attachments:",
+    caseData.attachments.length
+  );
+  console.log("Status:", caseData.status);
+  console.log("==================================");
+  console.log("");
 
   return caseData;
 }
 
-function resolvePendingCase(conversationId, messageId) {
+// ============================================================
+// RESOLVE SLA CASE
+// ============================================================
+
+function resolvePendingCase(
+  conversationId,
+  messageId
+) {
   const key = String(conversationId);
 
-  const existingCase = pendingCases.get(key);
+  const existingCase =
+    pendingCases.get(key);
 
   if (!existingCase) {
     console.log(
-      `Staff reply received for conversation ${conversationId}, but no pending SLA case exists.`
+      `No pending SLA case for conversation ${conversationId}`
     );
 
     return;
   }
 
   existingCase.status = "responded";
-  existingCase.respondedAt = new Date().toISOString();
-  existingCase.responseMessageId = messageId;
+
+  existingCase.respondedAt =
+    new Date().toISOString();
+
+  existingCase.responseMessageId =
+    messageId;
 
   pendingCases.delete(key);
 
-  console.log("\n----------------------------------------");
-  console.log("SLA CASE RESOLVED");
-  console.log("----------------------------------------");
+  console.log("");
+  console.log("========== SLA CASE RESOLVED ==========");
   console.log("Conversation:", conversationId);
-  console.log("Original message:", existingCase.messageId);
-  console.log("Staff reply:", messageId);
-  console.log("Status: RESPONDED");
-  console.log("----------------------------------------\n");
+  console.log(
+    "Original message:",
+    existingCase.messageId
+  );
+  console.log(
+    "Staff response:",
+    messageId
+  );
+  console.log(
+    "Responded at:",
+    existingCase.respondedAt
+  );
+  console.log("Status: responded");
+  console.log("=======================================");
+  console.log("");
 }
 
 // ============================================================
-// SLA MONITOR
+// CHECK FOR OVERDUE SLA CASES
 // ============================================================
 
 function checkPendingCases() {
   const now = new Date();
 
   for (const [conversationId, caseData] of pendingCases) {
+
     if (caseData.status !== "pending") {
       continue;
     }
 
-    const deadline = new Date(caseData.deadline);
+    const deadline =
+      new Date(caseData.deadline);
 
     if (now >= deadline) {
+
       caseData.status = "escalation_due";
 
-      console.log("\n========================================");
-      console.log("!!! ESCALATION DUE !!!");
-      console.log("========================================");
-      console.log("Conversation:", conversationId);
-      console.log("Message:", caseData.messageId);
-      console.log("Client:", caseData.contactName || "Unknown");
-      console.log("Received:", caseData.createdAt);
-      console.log("Deadline:", caseData.deadline);
-      console.log("Status: ESCALATION_DUE");
-      console.log("========================================\n");
+      caseData.escalationDueAt =
+        now.toISOString();
+
+      console.log("");
+      console.log("========== ESCALATION DUE ==========");
+      console.log(
+        "Conversation:",
+        conversationId
+      );
+      console.log(
+        "Message ID:",
+        caseData.messageId
+      );
+      console.log(
+        "Contact:",
+        caseData.contactName || "Unknown"
+      );
+      console.log(
+        "Original message:",
+        caseData.content
+      );
+      console.log(
+        "Deadline:",
+        caseData.deadline
+      );
+      console.log(
+        "Escalation due:",
+        caseData.escalationDueAt
+      );
+      console.log("====================================");
+      console.log("");
 
       // IMPORTANT:
-      // No WhatsApp alert yet.
-      // This will be added after the SLA calculation
-      // is fully tested.
+      // Do not delete this case yet.
+      // Later this is where WhatsApp alert
+      // will be triggered.
     }
   }
 }
 
-// Check pending cases every 30 seconds.
-setInterval(checkPendingCases, 30 * 1000);
+// Check SLA cases every 30 seconds.
+setInterval(
+  checkPendingCases,
+  30 * 1000
+);
 
 // ============================================================
 // CHATWOOT WEBHOOK
 // ============================================================
 
-app.post("/webhooks/chatwoot", (req, res) => {
-  if (!verifyChatwootSignature(req)) {
-    console.error("❌ INVALID CHATWOOT WEBHOOK SIGNATURE");
+app.post(
+  "/webhooks/chatwoot",
+  (req, res) => {
 
-    return res.status(401).json({
-      received: false,
-      error: "Invalid webhook signature"
-    });
-  }
+    // --------------------------------------------------------
+    // SECURITY
+    // --------------------------------------------------------
 
-  const payload = req.body;
+    if (!verifyChatwootSignature(req)) {
 
-  if (payload.event !== "message_created") {
-    return res.status(200).json({
-      received: true,
-      ignored: true
-    });
-  }
+      console.error(
+        "INVALID CHATWOOT WEBHOOK SIGNATURE"
+      );
 
-  const messageType = payload.message_type;
+      return res.status(401).json({
+        received: false,
+        error: "Invalid webhook signature"
+      });
+    }
 
-  const message = payload.message || {};
+    const payload = req.body || {};
 
-  const conversation =
-    payload.conversation || {};
+    // --------------------------------------------------------
+    // ONLY PROCESS message_created
+    // --------------------------------------------------------
 
-  const sender =
-    payload.sender || {};
+    if (
+      payload.event &&
+      payload.event !== "message_created"
+    ) {
+      return res.status(200).json({
+        received: true,
+        ignored: true
+      });
+    }
 
-  const conversationId =
-    conversation.id || message.conversation_id;
+    // --------------------------------------------------------
+    // EXTRACT CHATWOOT DATA
+    // --------------------------------------------------------
 
-  const messageId =
-    payload.id || message.id;
+    const message =
+      payload.message || {};
 
-  const content =
-    payload.content ||
-    message.content ||
-    "";
+    const conversation =
+      payload.conversation || {};
 
-  const attachments =
-    message.attachments ||
-    payload.attachments ||
-    [];
+    const sender =
+      payload.sender || {};
 
-  // ----------------------------------------------------------
-  // CLIENT MESSAGE
-  // ----------------------------------------------------------
+    const conversationId =
+      conversation.id ||
+      message.conversation_id ||
+      null;
 
-  if (messageType === "incoming") {
-    console.log("\n========== CLIENT MESSAGE ==========");
-    console.log("Conversation:", conversationId);
-    console.log("Message:", messageId);
-    console.log("Content:", content);
-    console.log("Attachments:", attachments.length);
-    console.log("Sender type:", sender.type || "unknown");
+    const messageId =
+      payload.id ||
+      message.id ||
+      null;
+
+    const messageType =
+      payload.message_type ||
+      message.message_type ||
+      null;
+
+    const content =
+      payload.content ||
+      message.content ||
+      "";
+
+    const createdAt =
+      message.created_at ||
+      payload.created_at ||
+      new Date().toISOString();
 
     const contactName =
       sender.name ||
+      sender.email ||
+      sender.phone_number ||
+      sender.id ||
       "Unknown";
 
-    // For now EVERY incoming message creates an SLA case.
-    // Later AI classification will decide whether an SLA
-    // should actually be started.
-    createPendingCase({
-      conversationId,
-      messageId,
-      content,
-      createdAt:
-        payload.created_at ||
-        new Date().toISOString(),
-      contactName
-    });
+    const attachments =
+      message.attachments ||
+      payload.attachments ||
+      [];
 
-    console.log("====================================\n");
-  }
+    // --------------------------------------------------------
+    // BASIC LOG
+    // --------------------------------------------------------
 
-  // ----------------------------------------------------------
-  // STAFF REPLY
-  // ----------------------------------------------------------
-
-  else if (messageType === "outgoing") {
-    console.log("\n========== STAFF REPLY ==========");
-    console.log("Conversation:", conversationId);
-    console.log("Message:", messageId);
+    console.log("");
+    console.log("========== CHATWOOT MESSAGE ==========");
+    console.log("Event:", payload.event);
+    console.log("Message ID:", messageId);
+    console.log("Message Type:", messageType);
+    console.log(
+      "Conversation ID:",
+      conversationId
+    );
+    console.log("Contact:", contactName);
     console.log("Content:", content);
     console.log(
-      "Sender:",
-      sender.name || "Unknown"
+      "Attachments:",
+      attachments.length
     );
-    console.log("=================================\n");
+    console.log("======================================");
 
-    resolvePendingCase(
-      conversationId,
-      messageId
+    // --------------------------------------------------------
+    // VALIDATION
+    // --------------------------------------------------------
+
+    if (!conversationId || !messageId) {
+
+      console.log(
+        "Missing conversation ID or message ID."
+      );
+
+      return res.status(200).json({
+        received: true,
+        ignored: true,
+        reason: "Missing conversation/message ID"
+      });
+    }
+
+    // --------------------------------------------------------
+    // CLIENT MESSAGE
+    // Chatwoot message_type = incoming
+    // --------------------------------------------------------
+
+    if (messageType === "incoming") {
+
+      createPendingCase({
+        conversationId,
+        messageId,
+        content,
+        createdAt,
+        contactName,
+        attachments
+      });
+
+      return res.status(200).json({
+        received: true,
+        processed: true,
+        type: "incoming",
+        sla: "started"
+      });
+    }
+
+    // --------------------------------------------------------
+    // STAFF MESSAGE
+    // Chatwoot message_type = outgoing
+    // --------------------------------------------------------
+
+    if (messageType === "outgoing") {
+
+      resolvePendingCase(
+        conversationId,
+        messageId
+      );
+
+      return res.status(200).json({
+        received: true,
+        processed: true,
+        type: "outgoing",
+        sla: "resolved"
+      });
+    }
+
+    // --------------------------------------------------------
+    // UNKNOWN MESSAGE TYPE
+    // --------------------------------------------------------
+
+    console.log(
+      "Unknown message type:",
+      messageType
     );
+
+    return res.status(200).json({
+      received: true,
+      processed: false,
+      reason: "Unknown message type"
+    });
   }
-
-  return res.status(200).json({
-    received: true
-  });
-});
+);
 
 // ============================================================
 // START SERVER
 // ============================================================
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `Chatwoot escalation service running on port ${PORT}`
-  );
+app.listen(
+  PORT,
+  "0.0.0.0",
+  () => {
+    console.log(
+      `Chatwoot escalation service running on port ${PORT}`
+    );
 
-  console.log(
-    `Working hours: ${WORK_START_HOUR}:00-${WORK_END_HOUR}:00`
-  );
+    console.log(
+      `Working hours: ${WORK_START_HOUR}:00 - ${WORK_END_HOUR}:00`
+    );
 
-  console.log(
-    `SLA: ${SLA_WORKING_HOURS} working hours`
-  );
-});
-```
+    console.log(
+      `SLA: ${SLA_WORKING_HOURS} working hours`
+    );
+  }
+);
