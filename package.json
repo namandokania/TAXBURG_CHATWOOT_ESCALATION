@@ -1,0 +1,12 @@
+{
+  "name": "chatwoot-ai-escalation",
+  "version": "1.0.0",
+  "description": "Chatwoot AI client message escalation service",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}
