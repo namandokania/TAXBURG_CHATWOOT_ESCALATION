@@ -4,129 +4,125 @@ import crypto from "crypto";
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const CHATWOOT_WEBHOOK_SECRET =
-  process.env.CHATWOOT_WEBHOOK_SECRET;
-
-const RAPIDROUTER_API_KEY =
-  process.env.RAPIDROUTER_API_KEY;
-
 // ============================================================
-// CONFIGURATION
+// CONFIG
 // ============================================================
+
+const CHATWOOT_WEBHOOK_SECRET = process.env.CHATWOOT_WEBHOOK_SECRET;
 
 const RAPIDROUTER_URL =
   "https://rapidrouter.ai/api/v1/chat/completions";
 
-const AI_MODEL =
-  "deepseek/deepseek-v4-flash";
+const RAPIDROUTER_API_KEY = process.env.RAPIDROUTER_API_KEY;
 
-const WORK_START_HOUR = 11;
-const WORK_END_HOUR = 19;
+const AI_MODEL = "deepseek/deepseek-v4-flash";
+
+// Chatwoot API
+const CHATWOOT_BASE_URL =
+  process.env.CHATWOOT_BASE_URL || "https://meet.dndokania.com";
+
+const CHATWOOT_API_TOKEN =
+  process.env.CHATWOOT_API_TOKEN;
+
+const CHATWOOT_ACCOUNT_ID =
+  process.env.CHATWOOT_ACCOUNT_ID || "1";
+
+const CHATWOOT_ALERT_CONVERSATION_ID =
+  process.env.CHATWOOT_ALERT_CONVERSATION_ID || "2";
+
+// Working hours
+const WORK_START_HOUR = 11; // 11:00 AM
+const WORK_END_HOUR = 19;   // 7:00 PM
+
+// SLA
 const SLA_WORKING_HOURS = 4;
 
-// Pilot-only in-memory storage.
+// In-memory pending cases for pilot
 const pendingCases = new Map();
 
 // ============================================================
-// EXPRESS
+// RAW BODY CAPTURE
 // ============================================================
 
 app.use(
   express.json({
     verify: (req, res, buf) => {
-      req.rawBody = Buffer.from(buf);
-    }
+      req.rawBody = buf.toString("utf8");
+    },
   })
 );
 
 // ============================================================
-// HEALTH
+// BASIC ROUTES
 // ============================================================
 
 app.get("/", (req, res) => {
   res.json({
-    status: "ok",
     service: "Chatwoot AI Escalation",
-    model: AI_MODEL,
-    time: new Date().toISOString()
+    status: "running",
+    ai_model: AI_MODEL,
+    sla_working_hours: SLA_WORKING_HOURS,
+    working_hours: "11:00-19:00",
+    chatwoot_alert_conversation: CHATWOOT_ALERT_CONVERSATION_ID,
   });
 });
 
 app.get("/health", (req, res) => {
   res.json({
-    status: "healthy"
+    status: "healthy",
   });
 });
 
 // ============================================================
-// CHATWOOT SIGNATURE VERIFICATION
+// CHATWOOT WEBHOOK SIGNATURE VERIFICATION
 // ============================================================
 
-function verifyChatwootSignature(req) {
+function verifyChatwootWebhook(req) {
   if (!CHATWOOT_WEBHOOK_SECRET) {
-    console.error(
-      "CHATWOOT_WEBHOOK_SECRET is not configured"
+    console.error("CHATWOOT_WEBHOOK_SECRET is missing");
+    return false;
+  }
+
+  const timestamp = req.headers["x-chatwoot-timestamp"];
+  const signature = req.headers["x-chatwoot-signature"];
+
+  if (!timestamp || !signature) {
+    console.error("Missing Chatwoot webhook headers");
+    return false;
+  }
+
+  const timestampNumber = Number(timestamp);
+
+  if (!Number.isFinite(timestampNumber)) {
+    console.error("Invalid Chatwoot timestamp");
+    return false;
+  }
+
+  // Reject requests older/newer than 5 minutes
+  const now = Math.floor(Date.now() / 1000);
+
+  if (Math.abs(now - timestampNumber) > 300) {
+    console.error("Chatwoot webhook timestamp outside allowed window");
+    return false;
+  }
+
+  const rawBody = req.rawBody || "";
+
+  const payload = `${timestamp}.${rawBody}`;
+
+  const expectedSignature = crypto
+    .createHmac("sha256", CHATWOOT_WEBHOOK_SECRET)
+    .update(payload)
+    .digest("hex");
+
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(signature),
+      Buffer.from(expectedSignature)
     );
+  } catch {
     return false;
   }
-
-  const timestamp =
-    req.get("X-Chatwoot-Timestamp");
-
-  const signature =
-    req.get("X-Chatwoot-Signature");
-
-  if (!timestamp || !signature || !req.rawBody) {
-    return false;
-  }
-
-  const timestampSeconds = Number(timestamp);
-
-  if (!Number.isFinite(timestampSeconds)) {
-    return false;
-  }
-
-  const nowSeconds =
-    Math.floor(Date.now() / 1000);
-
-  if (
-    Math.abs(
-      nowSeconds - timestampSeconds
-    ) > 300
-  ) {
-    return false;
-  }
-
-  const signedPayload =
-    `${timestamp}.${req.rawBody.toString("utf8")}`;
-
-  const expectedSignature =
-    "sha256=" +
-    crypto
-      .createHmac(
-        "sha256",
-        CHATWOOT_WEBHOOK_SECRET
-      )
-      .update(signedPayload)
-      .digest("hex");
-
-  const receivedBuffer =
-    Buffer.from(signature);
-
-  const expectedBuffer =
-    Buffer.from(expectedSignature);
-
-  if (
-    receivedBuffer.length !==
-    expectedBuffer.length
-  ) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(
-    receivedBuffer,
-    expectedBuffer
-  );
 }
 
 // ============================================================
@@ -136,111 +132,58 @@ function verifyChatwootSignature(req) {
 function isWorkingTime(date) {
   const hour = date.getHours();
 
-  return (
-    hour >= WORK_START_HOUR &&
-    hour < WORK_END_HOUR
-  );
+  return hour >= WORK_START_HOUR && hour < WORK_END_HOUR;
 }
 
+// Move a date to the next working period
 function moveToNextWorkingPeriod(date) {
   const result = new Date(date);
 
   const hour = result.getHours();
 
+  // Before working hours
   if (hour < WORK_START_HOUR) {
-    result.setHours(
-      WORK_START_HOUR,
-      0,
-      0,
-      0
-    );
-
+    result.setHours(WORK_START_HOUR, 0, 0, 0);
     return result;
   }
 
+  // At or after working hours
   if (hour >= WORK_END_HOUR) {
-    result.setDate(
-      result.getDate() + 1
-    );
-
-    result.setHours(
-      WORK_START_HOUR,
-      0,
-      0,
-      0
-    );
-
+    result.setDate(result.getDate() + 1);
+    result.setHours(WORK_START_HOUR, 0, 0, 0);
     return result;
   }
 
   return result;
 }
 
-function calculateWorkingDeadline(
-  startDate,
-  workingHours
-) {
+// ============================================================
+// SLA CALCULATOR
+// ============================================================
+
+function calculateWorkingDeadline(startDate, workingHours) {
   let current = new Date(startDate);
+  let remainingMs = workingHours * 60 * 60 * 1000;
 
-  let remainingMilliseconds =
-    workingHours *
-    60 *
-    60 *
-    1000;
+  current = moveToNextWorkingPeriod(current);
 
-  while (remainingMilliseconds > 0) {
+  while (remainingMs > 0) {
+    const endOfWorkingDay = new Date(current);
 
-    if (!isWorkingTime(current)) {
-      current =
-        moveToNextWorkingPeriod(current);
-
-      continue;
-    }
-
-    const endOfWorkingDay =
-      new Date(current);
-
-    endOfWorkingDay.setHours(
-      WORK_END_HOUR,
-      0,
-      0,
-      0
-    );
+    endOfWorkingDay.setHours(WORK_END_HOUR, 0, 0, 0);
 
     const availableToday =
-      endOfWorkingDay.getTime() -
-      current.getTime();
+      endOfWorkingDay.getTime() - current.getTime();
 
-    if (
-      remainingMilliseconds <=
-      availableToday
-    ) {
-      current = new Date(
-        current.getTime() +
-        remainingMilliseconds
-      );
-
-      remainingMilliseconds = 0;
-
-      break;
+    if (remainingMs <= availableToday) {
+      return new Date(current.getTime() + remainingMs);
     }
 
-    remainingMilliseconds -=
-      availableToday;
+    remainingMs -= availableToday;
 
-    current =
-      new Date(endOfWorkingDay);
-
-    current.setDate(
-      current.getDate() + 1
-    );
-
-    current.setHours(
-      WORK_START_HOUR,
-      0,
-      0,
-      0
-    );
+    current = new Date(current);
+    current.setDate(current.getDate() + 1);
+    current.setHours(WORK_START_HOUR, 0, 0, 0);
   }
 
   return current;
@@ -250,158 +193,117 @@ function calculateWorkingDeadline(
 // AI CLASSIFICATION
 // ============================================================
 
-async function classifyMessage({
-  content,
-  contactName,
-  attachments
-}) {
+async function classifyMessage(message) {
   if (!RAPIDROUTER_API_KEY) {
-    throw new Error(
-      "RAPIDROUTER_API_KEY is not configured"
-    );
+    throw new Error("RAPIDROUTER_API_KEY is missing");
   }
 
-  const attachmentInfo =
-    attachments && attachments.length > 0
-      ? `Yes (${attachments.length} attachment(s))`
-      : "No";
-
   const systemPrompt = `
-You are an AI message-triage classifier for a Chartered Accountant firm's WhatsApp inbox.
-
-Your job is to classify CLIENT messages according to how urgently the CA office needs to take action.
+You classify client WhatsApp messages for a Chartered Accountant's office.
 
 Return ONLY valid JSON.
-Do not return markdown.
-Do not return explanations outside JSON.
 
-Allowed priority values:
-- CRITICAL
-- IMPORTANT
-- NORMAL
-
-Rules:
+Priority definitions:
 
 CRITICAL:
-Messages that indicate a serious, urgent, deadline-sensitive, legally significant, financially significant, or potentially damaging matter requiring prompt staff attention.
-
-Examples:
-- Income Tax / GST / ROC / government notice requiring action
-- Hearing or compliance deadline
-- Search, survey, attachment, recovery, penalty or prosecution matter
-- Bank or major client escalation
-- Serious legal or tax issue
-- Urgent document/request where delay may cause loss or penalty
+- Serious, urgent, deadline-sensitive, legally significant,
+  financially significant, potentially damaging, or requiring
+  prompt attention.
+- Examples include tax notices, GST notices, legal notices,
+  urgent statutory deadlines, major payment/blocking issues,
+  serious compliance issues, or explicit urgent requests
+  involving a serious matter.
 
 IMPORTANT:
-Messages requiring meaningful staff action but which are not clearly critical or immediately dangerous.
-
-Examples:
-- Tax return / GST return issue
-- Client asking for status of important work
-- DSC renewal
-- Request for documents
-- Accounting or compliance problem
-- Important client follow-up
-- Work that should be handled within the same working day
+- Meaningful staff action is required, but the matter is not
+  clearly critical or immediately dangerous.
+- Examples include documents requiring checking, important
+  compliance questions, follow-ups, approvals, or substantive
+  client requests.
 
 NORMAL:
-Routine, informational, conversational, or low-priority messages that do not require urgent intervention.
-
-Examples:
-- Greetings
-- Simple acknowledgements
-- Routine questions
-- General information
-- Non-urgent follow-ups
-- Casual conversation
+- Routine, informational, administrative, conversational,
+  or low-priority messages.
+- Simple status questions or ordinary document requests.
 
 IMPORTANT:
-Do not classify a message as CRITICAL merely because it mentions a government department, notice, email, or document. Judge the actual urgency and required action.
+Do NOT classify something as CRITICAL merely because it mentions:
+- Income Tax department
+- GST department
+- government
+- notice
+- email
+- document
 
-Return exactly this JSON structure:
+Judge the actual seriousness and urgency.
+
+Return exactly:
 
 {
   "priority": "CRITICAL|IMPORTANT|NORMAL",
   "requires_action": true,
   "category": "short category",
-  "confidence": 0.00,
-  "reason": "short reason"
+  "confidence": 0.0,
+  "reason": "short explanation"
 }
 
-The requires_action value must be:
-- true for CRITICAL and IMPORTANT when staff action is required
-- false for NORMAL unless the message clearly requires staff action
-
-confidence must be a number between 0 and 1.
-`.trim();
+confidence must be between 0 and 1.
+`;
 
   const userPrompt = `
-Client name: ${contactName || "Unknown"}
-
 Client message:
-${content || "[No text content]"}
 
-Attachment present:
-${attachmentInfo}
-`.trim();
+${message || "(no text content)"}
+`;
 
-  const response = await fetch(
-    RAPIDROUTER_URL,
-    {
-      method: "POST",
+  const response = await fetch(RAPIDROUTER_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${RAPIDROUTER_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: AI_MODEL,
+      temperature: 0,
+      messages: [
+        {
+          role: "system",
+          content: systemPrompt,
+        },
+        {
+          role: "user",
+          content: userPrompt,
+        },
+      ],
+    }),
+  });
 
-      headers: {
-        "Content-Type":
-          "application/json",
-
-        "Authorization":
-          `Bearer ${RAPIDROUTER_API_KEY}`
-      },
-
-      body: JSON.stringify({
-        model: AI_MODEL,
-
-        temperature: 0,
-
-        messages: [
-          {
-            role: "system",
-            content: systemPrompt
-          },
-          {
-            role: "user",
-            content: userPrompt
-          }
-        ]
-      })
-    }
-  );
+  const responseText = await response.text();
 
   if (!response.ok) {
-    const errorText =
-      await response.text();
-
     throw new Error(
-      `RapidRouter HTTP ${response.status}: ${errorText}`
+      `RapidRouter HTTP ${response.status}: ${responseText}`
     );
   }
 
-  const data =
-    await response.json();
+  let data;
 
-  const rawContent =
+  try {
+    data = JSON.parse(responseText);
+  } catch {
+    throw new Error("RapidRouter returned invalid JSON response");
+  }
+
+  const content =
     data?.choices?.[0]?.message?.content;
 
-  if (!rawContent) {
-    throw new Error(
-      "RapidRouter returned no message content"
-    );
+  if (!content) {
+    throw new Error("RapidRouter response missing message content");
   }
 
-  let cleaned = rawContent.trim();
+  let cleaned = content.trim();
 
-  // Remove accidental markdown fences.
+  // Remove markdown code fences if model adds them
   cleaned = cleaned
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
@@ -412,23 +314,19 @@ ${attachmentInfo}
 
   try {
     result = JSON.parse(cleaned);
-  } catch (error) {
+  } catch {
     throw new Error(
-      `AI returned invalid JSON: ${cleaned}`
+      `AI returned non-JSON classification: ${content}`
     );
   }
 
   const allowedPriorities = [
     "CRITICAL",
     "IMPORTANT",
-    "NORMAL"
+    "NORMAL",
   ];
 
-  if (
-    !allowedPriorities.includes(
-      result.priority
-    )
-  ) {
+  if (!allowedPriorities.includes(result.priority)) {
     throw new Error(
       `Invalid AI priority: ${result.priority}`
     );
@@ -440,22 +338,85 @@ ${attachmentInfo}
   result.confidence =
     Number(result.confidence);
 
-  if (
-    !Number.isFinite(
-      result.confidence
-    )
-  ) {
-    result.confidence = 0;
+  return result;
+}
+
+// ============================================================
+// CHATWOOT ALERT
+// ============================================================
+
+async function sendChatwootAlert(caseData) {
+  if (!CHATWOOT_API_TOKEN) {
+    throw new Error("CHATWOOT_API_TOKEN is missing");
   }
 
-  result.confidence =
-    Math.max(
-      0,
-      Math.min(
-        1,
-        result.confidence
-      )
+  const url =
+    `${CHATWOOT_BASE_URL}/api/v1/accounts/` +
+    `${CHATWOOT_ACCOUNT_ID}/conversations/` +
+    `${CHATWOOT_ALERT_CONVERSATION_ID}/messages`;
+
+  const message = `
+🚨 CLIENT MESSAGE ESCALATION
+
+Priority: ${caseData.priority}
+
+Category: ${caseData.category}
+
+AI Confidence: ${caseData.confidence}
+
+Client Message:
+${caseData.content || "(no text content)"}
+
+Conversation ID: ${caseData.conversationId}
+
+Message ID: ${caseData.messageId}
+
+Received:
+${new Date(caseData.createdAt).toLocaleString("en-IN")}
+
+⏰ SLA exceeded:
+4 working hours
+
+Please check the client conversation in Chatwoot.
+`;
+
+  console.log(
+    `[CHATWOOT] Sending escalation for message ${caseData.messageId}`
+  );
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      api_access_token: CHATWOOT_API_TOKEN,
+    },
+    body: JSON.stringify({
+      content: message.trim(),
+      message_type: "outgoing",
+      private: false,
+      content_type: "text",
+    }),
+  });
+
+  const responseText = await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `Chatwoot API HTTP ${response.status}: ${responseText}`
     );
+  }
+
+  let result;
+
+  try {
+    result = JSON.parse(responseText);
+  } catch {
+    result = responseText;
+  }
+
+  console.log(
+    `[CHATWOOT] Escalation sent successfully for message ${caseData.messageId}`
+  );
 
   return result;
 }
@@ -465,133 +426,50 @@ ${attachmentInfo}
 // ============================================================
 
 function createPendingCase({
-  conversationId,
   messageId,
+  conversationId,
   content,
   createdAt,
-  contactName,
+  priority,
+  category,
+  confidence,
   attachments,
-  classification
 }) {
-  const startTime =
-    new Date(createdAt);
+  const startTime = new Date(createdAt || Date.now());
 
-  const deadline =
-    calculateWorkingDeadline(
-      startTime,
-      SLA_WORKING_HOURS
-    );
+  const deadline = calculateWorkingDeadline(
+    startTime,
+    SLA_WORKING_HOURS
+  );
 
   const caseData = {
-    conversationId,
     messageId,
+    conversationId,
     content,
-    contactName,
-    attachments:
-      attachments || [],
+    createdAt: startTime.toISOString(),
 
-    priority:
-      classification.priority,
+    priority,
+    category,
+    confidence,
 
-    requiresAction:
-      classification.requires_action,
+    attachments: attachments || [],
 
-    category:
-      classification.category,
-
-    confidence:
-      classification.confidence,
-
-    reason:
-      classification.reason,
-
-    createdAt:
-      startTime.toISOString(),
-
-    deadline:
-      deadline.toISOString(),
+    deadline: deadline.toISOString(),
 
     status: "pending",
 
-    createdAtSystem:
-      new Date().toISOString()
+    escalationSent: false,
+    escalationSentAt: null,
   };
 
-  const key =
-    String(conversationId);
-
-  pendingCases.set(
-    key,
-    caseData
-  );
-
-  console.log("");
-  console.log(
-    "========== NEW SLA CASE =========="
-  );
+  pendingCases.set(String(conversationId), caseData);
 
   console.log(
-    "Conversation:",
-    conversationId
-  );
-
-  console.log(
-    "Message ID:",
-    messageId
-  );
-
-  console.log(
-    "Contact:",
-    contactName || "Unknown"
-  );
-
-  console.log(
-    "Priority:",
-    classification.priority
-  );
-
-  console.log(
-    "Requires action:",
-    classification.requires_action
-  );
-
-  console.log(
-    "Category:",
-    classification.category
-  );
-
-  console.log(
-    "Confidence:",
-    classification.confidence
-  );
-
-  console.log(
-    "AI reason:",
-    classification.reason
-  );
-
-  console.log(
-    "Created:",
-    caseData.createdAt
-  );
-
-  console.log(
-    "Deadline:",
-    caseData.deadline
-  );
-
-  console.log(
-    "Attachments:",
-    caseData.attachments.length
-  );
-
-  console.log(
-    "Status:",
-    caseData.status
-  );
-
-  console.log(
-    "=================================="
+    `[SLA] Pending case created | ` +
+    `conversation=${conversationId} | ` +
+    `message=${messageId} | ` +
+    `priority=${priority} | ` +
+    `deadline=${deadline.toISOString()}`
   );
 
   return caseData;
@@ -601,523 +479,300 @@ function createPendingCase({
 // RESOLVE SLA CASE
 // ============================================================
 
-function resolvePendingCase(
-  conversationId,
-  messageId
-) {
-  const key =
-    String(conversationId);
+function resolvePendingCase(conversationId, messageId) {
+  const key = String(conversationId);
 
-  const existingCase =
-    pendingCases.get(key);
+  const existingCase = pendingCases.get(key);
 
   if (!existingCase) {
     console.log(
-      `No pending SLA case for conversation ${conversationId}`
+      `[SLA] No pending case found for conversation ${conversationId}`
     );
 
     return;
   }
 
-  existingCase.status =
-    "responded";
+  existingCase.status = "responded";
+  existingCase.respondedAt = new Date().toISOString();
+  existingCase.responseMessageId = messageId;
 
-  existingCase.respondedAt =
-    new Date().toISOString();
-
-  existingCase.responseMessageId =
-    messageId;
+  console.log(
+    `[SLA] Case resolved | ` +
+    `conversation=${conversationId} | ` +
+    `originalMessage=${existingCase.messageId} | ` +
+    `response=${messageId}`
+  );
 
   pendingCases.delete(key);
-
-  console.log("");
-  console.log(
-    "========== SLA CASE RESOLVED =========="
-  );
-
-  console.log(
-    "Conversation:",
-    conversationId
-  );
-
-  console.log(
-    "Original message:",
-    existingCase.messageId
-  );
-
-  console.log(
-    "Priority:",
-    existingCase.priority
-  );
-
-  console.log(
-    "Staff response:",
-    messageId
-  );
-
-  console.log(
-    "Responded at:",
-    existingCase.respondedAt
-  );
-
-  console.log(
-    "Status: responded"
-  );
-
-  console.log(
-    "======================================="
-  );
 }
 
 // ============================================================
-// CHECK OVERDUE CASES
+// CHECK PENDING CASES
 // ============================================================
 
-function checkPendingCases() {
-  const now =
-    new Date();
+async function checkPendingCases() {
+  const now = new Date();
 
-  for (
-    const [
-      conversationId,
-      caseData
-    ] of pendingCases
-  ) {
-
-    if (
-      caseData.status !==
-      "pending"
-    ) {
+  for (const [conversationId, caseData] of pendingCases.entries()) {
+    if (caseData.status !== "pending") {
       continue;
     }
 
-    const deadline =
-      new Date(
-        caseData.deadline
-      );
+    if (caseData.escalationSent) {
+      continue;
+    }
+
+    const deadline = new Date(caseData.deadline);
 
     if (now >= deadline) {
-
-      caseData.status =
-        "escalation_due";
-
-      caseData.escalationDueAt =
-        now.toISOString();
-
-      console.log("");
       console.log(
-        "========== ESCALATION DUE =========="
+        `[SLA] SLA EXCEEDED | ` +
+        `conversation=${conversationId} | ` +
+        `message=${caseData.messageId}`
       );
 
-      console.log(
-        "Conversation:",
-        conversationId
-      );
+      try {
+        await sendChatwootAlert(caseData);
 
-      console.log(
-        "Message ID:",
-        caseData.messageId
-      );
+        caseData.escalationSent = true;
+        caseData.escalationSentAt = new Date().toISOString();
+        caseData.status = "escalated";
 
-      console.log(
-        "Contact:",
-        caseData.contactName ||
-        "Unknown"
-      );
+        console.log(
+          `[SLA] Escalation completed | ` +
+          `conversation=${conversationId}`
+        );
 
-      console.log(
-        "Priority:",
-        caseData.priority
-      );
+        // Keep the case in memory so we don't send duplicates.
+        pendingCases.set(conversationId, caseData);
+      } catch (error) {
+        console.error(
+          `[CHATWOOT] Failed to send escalation:`,
+          error.message
+        );
 
-      console.log(
-        "Original message:",
-        caseData.content
-      );
-
-      console.log(
-        "Deadline:",
-        caseData.deadline
-      );
-
-      console.log(
-        "Escalation due:",
-        caseData.escalationDueAt
-      );
-
-      console.log(
-        "===================================="
-      );
-
-      // WhatsApp alert will be added later.
+        // Keep case pending.
+        // The next 30-second check will retry.
+      }
     }
   }
 }
-
-// Check every 30 seconds.
-setInterval(
-  checkPendingCases,
-  30 * 1000
-);
 
 // ============================================================
 // CHATWOOT WEBHOOK
 // ============================================================
 
-app.post(
-  "/webhooks/chatwoot",
-  async (req, res) => {
+app.post("/webhooks/chatwoot", async (req, res) => {
+  if (!verifyChatwootWebhook(req)) {
+    console.error("[WEBHOOK] Invalid Chatwoot signature");
 
-    // --------------------------------------------------------
-    // SECURITY
-    // --------------------------------------------------------
+    return res.status(401).json({
+      error: "Invalid signature",
+    });
+  }
 
-    if (
-      !verifyChatwootSignature(req)
-    ) {
+  // Respond immediately to Chatwoot.
+  res.status(200).json({
+    received: true,
+  });
 
-      console.error(
-        "INVALID CHATWOOT WEBHOOK SIGNATURE"
-      );
+  try {
+    const payload = req.body;
 
-      return res.status(401).json({
-        received: false,
-        error:
-          "Invalid webhook signature"
-      });
+    console.log(
+      `[WEBHOOK] Event received: ${payload?.event}`
+    );
+
+    if (payload?.event !== "message_created") {
+      return;
     }
 
-    const payload =
-      req.body || {};
-
-    // --------------------------------------------------------
-    // ONLY PROCESS message_created
-    // --------------------------------------------------------
-
-    if (
-      payload.event &&
-      payload.event !==
-        "message_created"
-    ) {
-      return res.status(200).json({
-        received: true,
-        ignored: true
-      });
-    }
-
-    // --------------------------------------------------------
-    // EXTRACT DATA
-    // --------------------------------------------------------
-
-    const message =
-      payload.message || {};
-
-    const conversation =
-      payload.conversation || {};
-
-    const sender =
-      payload.sender || {};
-
-    const conversationId =
-      conversation.id ||
-      message.conversation_id ||
-      null;
+    const messageType = payload?.message_type;
 
     const messageId =
-      payload.id ||
-      message.id ||
-      null;
+      payload?.id ||
+      payload?.message?.id;
 
-    const messageType =
-      payload.message_type ||
-      message.message_type ||
-      null;
+    const conversationId =
+      payload?.conversation?.id ||
+      payload?.conversation_id;
 
     const content =
-      payload.content ||
-      message.content ||
+      payload?.content ||
+      payload?.message?.content ||
       "";
 
     const createdAt =
-      message.created_at ||
-      payload.created_at ||
+      payload?.created_at ||
       new Date().toISOString();
 
-    const contactName =
-      sender.name ||
-      sender.email ||
-      sender.phone_number ||
-      sender.id ||
-      "Unknown";
-
     const attachments =
-      message.attachments ||
-      payload.attachments ||
+      payload?.attachments ||
+      payload?.message?.attachments ||
       [];
 
-    // --------------------------------------------------------
-    // BASIC LOG
-    // --------------------------------------------------------
-
-    console.log("");
     console.log(
-      "========== CHATWOOT MESSAGE =========="
-    );
-
-    console.log(
-      "Event:",
-      payload.event
-    );
-
-    console.log(
-      "Message ID:",
-      messageId
-    );
-
-    console.log(
-      "Message Type:",
-      messageType
-    );
-
-    console.log(
-      "Conversation ID:",
-      conversationId
-    );
-
-    console.log(
-      "Contact:",
-      contactName
-    );
-
-    console.log(
-      "Content:",
-      content
-    );
-
-    console.log(
-      "Attachments:",
-      attachments.length
-    );
-
-    console.log(
-      "======================================"
+      `[WEBHOOK] message=${messageId} | ` +
+      `type=${messageType} | ` +
+      `conversation=${conversationId}`
     );
 
     // --------------------------------------------------------
-    // VALIDATION
+    // STAFF RESPONSE
     // --------------------------------------------------------
 
-    if (
-      !conversationId ||
-      !messageId
-    ) {
-
-      console.log(
-        "Missing conversation ID or message ID."
+    if (messageType === "outgoing") {
+      resolvePendingCase(
+        conversationId,
+        messageId
       );
 
-      return res.status(200).json({
-        received: true,
-        ignored: true,
-        reason:
-          "Missing conversation/message ID"
-      });
+      return;
     }
 
     // --------------------------------------------------------
     // CLIENT MESSAGE
     // --------------------------------------------------------
 
-    if (
-      messageType === "incoming"
-    ) {
-
-      console.log("");
+    if (messageType !== "incoming") {
       console.log(
-        "AI CLASSIFICATION STARTED..."
+        `[WEBHOOK] Ignoring message type: ${messageType}`
       );
 
-      try {
+      return;
+    }
 
-        const classification =
-          await classifyMessage({
-            content,
-            contactName,
-            attachments
-          });
+    // Ignore our own alert conversation.
+    //
+    // This is important because when Chatwoot sends the
+    // escalation to conversation 2, Chatwoot will itself
+    // generate a message_created webhook.
+    //
+    // We don't want that message to create an SLA case.
+    if (
+      String(conversationId) ===
+      String(CHATWOOT_ALERT_CONVERSATION_ID)
+    ) {
+      console.log(
+        `[WEBHOOK] Ignoring alert conversation ${conversationId}`
+      );
 
-        console.log("");
-        console.log(
-          "========== AI CLASSIFICATION =========="
-        );
-
-        console.log(
-          "Priority:",
-          classification.priority
-        );
-
-        console.log(
-          "Requires action:",
-          classification.requires_action
-        );
-
-        console.log(
-          "Category:",
-          classification.category
-        );
-
-        console.log(
-          "Confidence:",
-          classification.confidence
-        );
-
-        console.log(
-          "Reason:",
-          classification.reason
-        );
-
-        console.log(
-          "======================================="
-        );
-
-        // ----------------------------------------------------
-        // NORMAL = NO SLA
-        // ----------------------------------------------------
-
-        if (
-          classification.priority ===
-            "NORMAL" ||
-          !classification.requires_action
-        ) {
-
-          console.log(
-            "NORMAL / NO ACTION → SLA NOT STARTED"
-          );
-
-          return res.status(200).json({
-            received: true,
-            processed: true,
-            type: "incoming",
-            ai: classification,
-            sla: "not_started"
-          });
-        }
-
-        // ----------------------------------------------------
-        // CRITICAL / IMPORTANT = START SLA
-        // ----------------------------------------------------
-
-        createPendingCase({
-          conversationId,
-          messageId,
-          content,
-          createdAt,
-          contactName,
-          attachments,
-          classification
-        });
-
-        return res.status(200).json({
-          received: true,
-          processed: true,
-          type: "incoming",
-          ai: classification,
-          sla: "started"
-        });
-
-      } catch (error) {
-
-        console.error("");
-        console.error(
-          "========== AI CLASSIFICATION ERROR =========="
-        );
-
-        console.error(
-          error.message
-        );
-
-        console.error(
-          "=============================================="
-        );
-
-        // IMPORTANT:
-        // For this pilot, do NOT automatically
-        // create an SLA case if the AI fails.
-        // We will decide the fallback policy
-        // after observing the pilot.
-
-        return res.status(200).json({
-          received: true,
-          processed: true,
-          type: "incoming",
-          ai: "error",
-          sla: "not_started"
-        });
-      }
+      return;
     }
 
     // --------------------------------------------------------
-    // STAFF MESSAGE
+    // AI CLASSIFICATION
+    // --------------------------------------------------------
+
+    let classification;
+
+    try {
+      classification = await classifyMessage(content);
+
+      console.log(
+        `[AI] Classification | ` +
+        `priority=${classification.priority} | ` +
+        `requires_action=${classification.requires_action} | ` +
+        `category=${classification.category} | ` +
+        `confidence=${classification.confidence}`
+      );
+
+      console.log(
+        `[AI] Reason: ${classification.reason}`
+      );
+    } catch (error) {
+      console.error(
+        `[AI] Classification failed:`,
+        error.message
+      );
+
+      // Pilot safety behavior:
+      // If AI fails, DO NOT automatically create an SLA case.
+      return;
+    }
+
+    // --------------------------------------------------------
+    // NORMAL / NO ACTION
     // --------------------------------------------------------
 
     if (
-      messageType === "outgoing"
+      classification.priority === "NORMAL" ||
+      classification.requires_action !== true
     ) {
-
-      resolvePendingCase(
-        conversationId,
-        messageId
+      console.log(
+        `[SLA] No SLA created for message ${messageId}`
       );
 
-      return res.status(200).json({
-        received: true,
-        processed: true,
-        type: "outgoing",
-        sla: "resolved"
-      });
+      return;
     }
 
     // --------------------------------------------------------
-    // UNKNOWN TYPE
+    // CRITICAL / IMPORTANT
     // --------------------------------------------------------
 
-    console.log(
-      "Unknown message type:",
-      messageType
-    );
+    createPendingCase({
+      messageId,
+      conversationId,
+      content,
+      createdAt,
 
-    return res.status(200).json({
-      received: true,
-      processed: false,
-      reason:
-        "Unknown message type"
+      priority: classification.priority,
+      category: classification.category,
+      confidence: classification.confidence,
+
+      attachments,
     });
+  } catch (error) {
+    console.error(
+      "[WEBHOOK] Processing error:",
+      error
+    );
   }
-);
+});
+
+// ============================================================
+// SLA CHECKER
+// ============================================================
+
+setInterval(() => {
+  checkPendingCases().catch((error) => {
+    console.error(
+      "[SLA] Checker error:",
+      error
+    );
+  });
+}, 30 * 1000);
 
 // ============================================================
 // START SERVER
 // ============================================================
 
-app.listen(
-  PORT,
-  "0.0.0.0",
-  () => {
+app.listen(PORT, () => {
+  console.log(
+    `Chatwoot AI Escalation service listening on port ${PORT}`
+  );
 
-    console.log(
-      `Chatwoot escalation service running on port ${PORT}`
-    );
+  console.log(
+    `AI model: ${AI_MODEL}`
+  );
 
-    console.log(
-      `AI model: ${AI_MODEL}`
-    );
+  console.log(
+    `Working hours: ${WORK_START_HOUR}:00-${WORK_END_HOUR}:00`
+  );
 
-    console.log(
-      `Working hours: ${WORK_START_HOUR}:00 - ${WORK_END_HOUR}:00`
-    );
+  console.log(
+    `SLA: ${SLA_WORKING_HOURS} working hours`
+  );
 
-    console.log(
-      `SLA: ${SLA_WORKING_HOURS} working hours`
-    );
-  }
-);
+  console.log(
+    `Chatwoot: ${CHATWOOT_BASE_URL}`
+  );
+
+  console.log(
+    `Alert account: ${CHATWOOT_ACCOUNT_ID}`
+  );
+
+  console.log(
+    `Alert conversation: ${CHATWOOT_ALERT_CONVERSATION_ID}`
+  );
+});
