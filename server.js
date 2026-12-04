@@ -55,7 +55,7 @@ const WORK_END_HOUR = 19;   // 7:00 PM IST
 // SLA
 // ============================================================
 
-const SLA_WORKING_HOURS = 4;
+const SLA_TEST_MINUTES = 2;
 
 // ============================================================
 // IN-MEMORY PENDING CASES
