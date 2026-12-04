@@ -743,43 +743,6 @@ setInterval(() => {
 }, 30 * 1000);
 
 // ============================================================
-// TEMPORARY CHATWOOT API TEST
-// REMOVE AFTER SUCCESSFUL TEST
-// ============================================================
-
-app.get("/test-chatwoot-alert", async (req, res) => {
-  try {
-    const result = await sendChatwootAlert({
-      messageId: "TEST-API-001",
-      conversationId: "TEST-CLIENT",
-      content:
-        "This is a TEST alert from the Chatwoot AI Escalation service.",
-      createdAt: new Date().toISOString(),
-      priority: "CRITICAL",
-      category: "API Test",
-      confidence: 1,
-      attachments: [],
-    });
-
-    res.json({
-      success: true,
-      message: "Chatwoot alert sent",
-      result,
-    });
-  } catch (error) {
-    console.error(
-      "[TEST] Chatwoot alert failed:",
-      error
-    );
-
-    res.status(500).json({
-      success: false,
-      error: error.message,
-    });
-  }
-});
-
-// ============================================================
 // START SERVER
 // ============================================================
 
