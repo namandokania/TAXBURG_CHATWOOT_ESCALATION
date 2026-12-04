@@ -55,6 +55,12 @@ const WORK_END_HOUR = 19;   // 7:00 PM IST
 // SLA
 // ============================================================
 
+// TEMPORARY TEST MODE
+// Critical/Important messages will escalate after 2 minutes.
+//
+// IMPORTANT:
+// This is only for testing.
+// Change back to the production SLA after testing.
 const SLA_TEST_MINUTES = 2;
 
 // ============================================================
@@ -89,7 +95,7 @@ app.get("/", (req, res) => {
     service: "Chatwoot AI Escalation",
     status: "running",
     ai_model: AI_MODEL,
-    sla_working_hours: SLA_WORKING_HOURS,
+    sla_test_minutes: SLA_TEST_MINUTES,
     working_hours: "11:00-19:00 IST",
     chatwoot_alert_conversation:
       CHATWOOT_ALERT_CONVERSATION_ID,
@@ -360,6 +366,11 @@ function moveToNextWorkingPeriod(date) {
 // SLA CALCULATOR
 // ============================================================
 
+// Production working-hour calculator.
+// Currently not used during 2-minute TEST MODE.
+//
+// It will be used again when production SLA is restored.
+
 function calculateWorkingDeadline(
   startDate,
   workingHours
@@ -395,7 +406,7 @@ function calculateWorkingDeadline(
     ) {
       return new Date(
         current.getTime() +
-          remainingMs
+        remainingMs
       );
     }
 
@@ -640,7 +651,7 @@ ${new Date(
 })}
 
 ⏰ SLA exceeded:
-4 working hours
+2 minutes (TEST MODE)
 
 Please check the client conversation in Chatwoot.
 `;
@@ -712,10 +723,18 @@ function createPendingCase({
   const startTime =
     normalizeCreatedAt(createdAt);
 
+  // ==========================================================
+  // TEMPORARY TEST MODE
+  // ==========================================================
+  //
+  // Escalate exactly 2 minutes after receiving the message.
+  //
+  // This bypasses the normal 4-working-hour calculation.
+  //
   const deadline =
-    calculateWorkingDeadline(
-      startTime,
-      SLA_WORKING_HOURS
+    new Date(
+      startTime.getTime() +
+      SLA_TEST_MINUTES * 60 * 1000
     );
 
   const caseData = {
@@ -1180,7 +1199,7 @@ app.listen(
     );
 
     console.log(
-      `SLA: ${SLA_WORKING_HOURS} working hours`
+      `SLA TEST MODE: ${SLA_TEST_MINUTES} minutes`
     );
 
     console.log(
