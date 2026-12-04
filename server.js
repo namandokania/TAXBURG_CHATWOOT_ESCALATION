@@ -653,7 +653,7 @@ ${new Date(
 ⏰ SLA exceeded:
 2 minutes (TEST MODE)
 
-Please check the client conversation in Chatwoot.
+Please check the client conversation in Meet.
 `;
 
   console.log(
@@ -981,6 +981,20 @@ app.post(
         payload?.message?.conversation?.id ||
         payload?.conversation_id;
 
+// ------------------------------------------------------
+// CONTACT DETAILS
+// ------------------------------------------------------
+
+const contactName =
+  payload?.conversation?.meta?.sender?.name ||
+  payload?.sender?.name ||
+  "Unknown";
+
+const contactPhone =
+  payload?.conversation?.meta?.sender?.phone_number ||
+  payload?.sender?.phone_number ||
+  "Unknown";
+      
       // ------------------------------------------------------
       // MESSAGE CONTENT
       // ------------------------------------------------------
