@@ -84,8 +84,53 @@ function verifyChatwootWebhook(req) {
   }
 
   const timestamp = req.headers["x-chatwoot-timestamp"];
-  const signature = req.headers["x-chatwoot-signature"];
+const signature = req.headers["x-chatwoot-signature"];
+const timestamp = req.headers["x-chatwoot-timestamp"];
+const secret = process.env.CHATWOOT_WEBHOOK_SECRET;
 
+console.log(
+  `[WEBHOOK DEBUG] timestamp present: ${!!timestamp} | signature present: ${!!signature} | secret present: ${!!secret}`
+);
+
+if (!timestamp || !signature || !secret) {
+  console.error("[WEBHOOK] Missing signature authentication data");
+
+  return res.status(401).json({
+    error: "Missing webhook authentication data",
+  });
+}
+
+console.log(
+  `[WEBHOOK DEBUG] timestamp=${timestamp} | signature length=${signature.length}`
+);
+
+const signedPayload = `${timestamp}.${req.rawBody}`;
+
+const expectedSignature =
+  "sha256=" +
+  crypto
+    .createHmac("sha256", secret)
+    .update(signedPayload)
+    .digest("hex");
+
+const receivedBuffer = Buffer.from(signature);
+const expectedBuffer = Buffer.from(expectedSignature);
+
+const validSignature =
+  receivedBuffer.length === expectedBuffer.length &&
+  crypto.timingSafeEqual(receivedBuffer, expectedBuffer);
+
+console.log(
+  `[WEBHOOK DEBUG] signature valid: ${validSignature}`
+);
+
+if (!validSignature) {
+  console.error("[WEBHOOK] Invalid Chatwoot signature");
+
+  return res.status(401).json({
+    error: "Invalid Chatwoot signature",
+  });
+}
   if (!timestamp || !signature) {
     console.error("Missing Chatwoot webhook headers");
     return false;
