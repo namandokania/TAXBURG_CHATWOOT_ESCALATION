@@ -388,7 +388,9 @@ Please check the client conversation in Chatwoot.
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      api_access_token: CHATWOOT_API_TOKEN,
+
+      // Chatwoot current Bearer authentication
+      Authorization: `Bearer ${CHATWOOT_API_TOKEN}`,
     },
     body: JSON.stringify({
       content: message.trim(),
@@ -644,11 +646,8 @@ app.post("/webhooks/chatwoot", async (req, res) => {
 
     // Ignore our own alert conversation.
     //
-    // This is important because when Chatwoot sends the
-    // escalation to conversation 2, Chatwoot will itself
-    // generate a message_created webhook.
-    //
-    // We don't want that message to create an SLA case.
+    // This prevents the alert sent to personal WhatsApp
+    // from creating another SLA case.
     if (
       String(conversationId) ===
       String(CHATWOOT_ALERT_CONVERSATION_ID)
@@ -753,7 +752,8 @@ app.get("/test-chatwoot-alert", async (req, res) => {
     const result = await sendChatwootAlert({
       messageId: "TEST-API-001",
       conversationId: "TEST-CLIENT",
-      content: "This is a TEST alert from the Chatwoot AI Escalation service.",
+      content:
+        "This is a TEST alert from the Chatwoot AI Escalation service.",
       createdAt: new Date().toISOString(),
       priority: "CRITICAL",
       category: "API Test",
@@ -767,7 +767,10 @@ app.get("/test-chatwoot-alert", async (req, res) => {
       result,
     });
   } catch (error) {
-    console.error("[TEST] Chatwoot alert failed:", error);
+    console.error(
+      "[TEST] Chatwoot alert failed:",
+      error
+    );
 
     res.status(500).json({
       success: false,
