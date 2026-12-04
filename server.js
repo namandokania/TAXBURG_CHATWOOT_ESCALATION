@@ -61,7 +61,7 @@ const WORK_END_HOUR = 19;   // 7:00 PM IST
 // IMPORTANT:
 // This is only for testing.
 // Change back to the production SLA after testing.
-const SLA_TEST_MINUTES = 2;
+const SLA_MINUTES = Number(process.env.SLA_MINUTES);
 
 // ============================================================
 // IN-MEMORY PENDING CASES
