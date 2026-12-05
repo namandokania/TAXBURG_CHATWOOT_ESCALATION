@@ -61,7 +61,16 @@ const WORK_END_HOUR = 19;   // 7:00 PM IST
 // IMPORTANT:
 // This is only for testing.
 // Change back to the production SLA after testing.
-const SLA_MINUTES = Number(process.env.SLA_MINUTES);
+const ESCALATION_MODE =
+  (process.env.ESCALATION_MODE || "DAILY").toUpperCase();
+
+const DAILY_ESCALATION_HOUR = Number(
+  process.env.DAILY_ESCALATION_HOUR || 17
+);
+
+const DAILY_ESCALATION_MINUTE = Number(
+  process.env.DAILY_ESCALATION_MINUTE || 0
+);
 
 // ============================================================
 // IN-MEMORY PENDING CASES
@@ -95,8 +104,8 @@ app.get("/", (req, res) => {
     service: "Chatwoot AI Escalation",
     status: "running",
     ai_model: AI_MODEL,
-    sla_test_minutes: SLA_TEST_MINUTES,
-    working_hours: "11:00-19:00 IST",
+    escalation_mode: ESCALATION_MODE,
+    daily_escalation_time: `${String(DAILY_ESCALATION_HOUR).padStart(2, "0")}:${String(DAILY_ESCALATION_MINUTE).padStart(2, "0")} IST`,
     chatwoot_alert_conversation:
       CHATWOOT_ALERT_CONVERSATION_ID,
   });
@@ -628,7 +637,13 @@ async function sendChatwootAlert(
     `${CHATWOOT_ALERT_CONVERSATION_ID}/messages`;
 
   const message = `
-🚨 CLIENT MESSAGE ESCALATION
+🚨 CLIENT MESSAGE ESCALATION — DAILY
+
+Client:
+${caseData.contactName || "Unknown"}
+
+Contact:
+${caseData.contactPhone || "Unknown"}
 
 Priority: ${caseData.priority}
 
@@ -650,8 +665,11 @@ ${new Date(
   timeZone: "Asia/Kolkata",
 })}
 
-⏰ SLA exceeded:
-2 minutes (TEST MODE)
+⏰ Daily escalation cutoff:
+5:00 PM IST
+
+Pending for:
+${formatPendingDuration(caseData.createdAt)}
 
 Please check the client conversation in Meet.
 `;
@@ -707,6 +725,90 @@ Please check the client conversation in Meet.
 }
 
 // ============================================================
+// DAILY ESCALATION HELPERS
+// ============================================================
+
+function calculateDailyEscalationDeadline(startDate) {
+  const result = new Date(startDate);
+
+  const cutoffToday = new Date(result);
+  cutoffToday.setHours(
+    DAILY_ESCALATION_HOUR,
+    DAILY_ESCALATION_MINUTE,
+    0,
+    0
+  );
+
+  // Message before 5:00 PM belongs to today's 5:00 PM batch.
+  if (result < cutoffToday) {
+    return cutoffToday;
+  }
+
+  // Message at/after 5:00 PM belongs to tomorrow's batch.
+  const cutoffTomorrow = new Date(cutoffToday);
+  cutoffTomorrow.setDate(cutoffTomorrow.getDate() + 1);
+
+  return cutoffTomorrow;
+}
+
+function formatPendingDuration(createdAt) {
+  const start = new Date(createdAt);
+  const now = new Date();
+  let seconds = Math.max(0, Math.floor((now.getTime() - start.getTime()) / 1000));
+
+  const hours = Math.floor(seconds / 3600);
+  seconds %= 3600;
+  const minutes = Math.floor(seconds / 60);
+
+  if (hours > 0) {
+    return `${hours} hours ${minutes} minutes`;
+  }
+
+  return `${minutes} minutes`;
+}
+
+// ============================================================
+// CONVERSATION CLOSING / GREETING FILTER
+// ============================================================
+
+function isConversationClosingMessage(content) {
+  if (!content) return false;
+
+  const normalized = content
+    .toLowerCase()
+    .trim()
+    .replace(/[.!?,]+$/g, "")
+    .replace(/\s+/g, " ");
+
+  const closingMessages = [
+    "hi", "hii", "hiii", "hello", "hey",
+    "hi sir", "hii sir", "hiii sir", "hello sir", "hey sir",
+    "thanks", "thank you", "thankyou", "thanks sir", "thank you sir", "thankyou sir",
+    "ok", "okay", "ok sir", "okay sir",
+    "thik hai", "theek hai", "thik h", "theek h", "thik hai sir", "theek hai sir",
+    "haan", "han", "haan sir", "han sir", "haan ji", "han ji", "ji", "ji sir",
+    "done", "done sir", "got it", "got it sir", "understood", "understood sir",
+    "fine", "fine sir", "no problem", "no problem sir",
+    "good morning", "good morning sir", "good afternoon", "good afternoon sir",
+    "good evening", "good evening sir"
+  ];
+
+  if (closingMessages.includes(normalized)) return true;
+
+  const combinedClosingPatterns = [
+    /^ok(ay)? sir thank(s| you)$/,
+    /^ok(ay)? thank(s| you)$/,
+    /^thank(s| you) sir$/,
+    /^thik hai thank(s| you)$/,
+    /^theek hai thank(s| you)$/,
+    /^ok(ay)? sir got it$/,
+    /^ok(ay)? got it$/
+  ];
+
+  return combinedClosingPatterns.some((pattern) => pattern.test(normalized));
+}
+
+// ============================================================
 // CREATE SLA CASE
 // ============================================================
 
@@ -719,23 +821,17 @@ function createPendingCase({
   category,
   confidence,
   attachments,
+  contactName,
+  contactPhone,
 }) {
   const startTime =
     normalizeCreatedAt(createdAt);
 
-  // ==========================================================
-  // TEMPORARY TEST MODE
-  // ==========================================================
-  //
-  // Escalate exactly 2 minutes after receiving the message.
-  //
-  // This bypasses the normal 4-working-hour calculation.
-  //
-  const deadline =
-    new Date(
-      startTime.getTime() +
-      SLA_TEST_MINUTES * 60 * 1000
-    );
+  // Daily batch rule:
+  // Messages received from 5:01 PM on Day 1 through 4:59 PM
+  // on Day 2 are escalated at 5:00 PM on Day 2.
+  // A message received at or after 5:00 PM waits for the next day's cutoff.
+  const deadline = calculateDailyEscalationDeadline(startTime);
 
   const caseData = {
     messageId,
@@ -751,6 +847,9 @@ function createPendingCase({
 
     attachments:
       attachments || [],
+
+    contactName: contactName || "Unknown",
+    contactPhone: contactPhone || "Unknown",
 
     deadline:
       deadline.toISOString(),
@@ -772,6 +871,8 @@ function createPendingCase({
     `conversation=${conversationId} | ` +
     `message=${messageId} | ` +
     `priority=${priority} | ` +
+    `client=${contactName || "Unknown"} | ` +
+    `phone=${contactPhone || "Unknown"} | ` +
     `deadline=${deadline.toISOString()}`
   );
 
@@ -855,7 +956,7 @@ async function checkPendingCases() {
       now >= deadline
     ) {
       console.log(
-        `[SLA] SLA EXCEEDED | ` +
+        `[DAILY] ESCALATION DUE | ` +
         `conversation=${conversationId} | ` +
         `message=${caseData.messageId}`
       );
@@ -875,7 +976,7 @@ async function checkPendingCases() {
           "escalated";
 
         console.log(
-          `[SLA] Escalation completed | ` +
+          `[DAILY] Escalation completed | ` +
           `conversation=${conversationId}`
         );
 
@@ -887,7 +988,7 @@ async function checkPendingCases() {
         );
       } catch (error) {
         console.error(
-          `[CHATWOOT] Failed to send escalation:`,
+          `[CHATWOOT] Failed to send daily escalation:`,
           error.message
         );
 
@@ -1025,7 +1126,11 @@ const contactPhone =
       console.log(
         `[WEBHOOK] message=${messageId} | ` +
         `type=${messageType} | ` +
-        `conversation=${conversationId}`
+        `conversation=${conversationId} | ` +
+        `content="${content || "(no text content)"}" | ` +
+        `attachments=${attachments.length} | ` +
+        `client="${contactName}" | ` +
+        `phone="${contactPhone}"`
       );
 
       // --------------------------------------------------------
@@ -1083,8 +1188,25 @@ const contactPhone =
       }
 
       // --------------------------------------------------------
+      // GREETING / CLOSING FILTER
+      // --------------------------------------------------------
+
+      if (isConversationClosingMessage(content)) {
+        console.log(
+          `[AI] Skipped greeting/closing message | ` +
+          `message=${messageId} | content="${content}"`
+        );
+        return;
+      }
+
+      // --------------------------------------------------------
       // AI CLASSIFICATION
       // --------------------------------------------------------
+
+      console.log(
+        `[AI] Classifying message ${messageId} | ` +
+        `content="${content || "(no text content)"}"`
+      );
 
       let classification;
 
@@ -1159,6 +1281,8 @@ const contactPhone =
           classification.confidence,
 
         attachments,
+        contactName,
+        contactPhone,
       });
 
     } catch (error) {
@@ -1208,12 +1332,13 @@ app.listen(
     );
 
     console.log(
-      `Working hours: ` +
-      `${WORK_START_HOUR}:00-${WORK_END_HOUR}:00 IST`
+      `Escalation mode: ${ESCALATION_MODE}`
     );
 
     console.log(
-      `SLA TEST MODE: ${SLA_TEST_MINUTES} minutes`
+      `Daily escalation cutoff: ` +
+      `${String(DAILY_ESCALATION_HOUR).padStart(2, "0")}:` +
+      `${String(DAILY_ESCALATION_MINUTE).padStart(2, "0")} IST`
     );
 
     console.log(
