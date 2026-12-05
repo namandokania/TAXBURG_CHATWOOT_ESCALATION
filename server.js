@@ -55,12 +55,9 @@ const WORK_END_HOUR = 19;   // 7:00 PM IST
 // SLA
 // ============================================================
 
-// TEMPORARY TEST MODE
-// Critical/Important messages will escalate after 2 minutes.
-//
-// IMPORTANT:
-// This is only for testing.
-// Change back to the production SLA after testing.
+// DAILY BATCH MODE
+// Unanswered client messages are reviewed by AI at the daily cutoff.
+// Default cutoff: 5:00 PM IST.
 const ESCALATION_MODE =
   (process.env.ESCALATION_MODE || "DAILY").toUpperCase();
 
@@ -78,7 +75,7 @@ const DAILY_ESCALATION_MINUTE = Number(
 
 // Pilot only.
 // Cases will be lost if the application restarts/redeploys.
-const pendingCases = new Map();
+const pendingMessages = new Map();
 
 // ============================================================
 // RAW BODY CAPTURE
@@ -809,193 +806,317 @@ function isConversationClosingMessage(content) {
 }
 
 // ============================================================
-// CREATE SLA CASE
+// OTP / VERIFICATION CODE FILTER
 // ============================================================
+//
+// OTP messages are ignored BEFORE any AI call.
+//
+// Examples ignored:
+//   3364764
+//   123456
+//   AD5463K
+//   Your OTP is 3364764
+//   OTP: AD5463K
+//
+// We deliberately require the message to be only an OTP/code
+// or a short OTP notification. A normal substantive message
+// containing a number/code is NOT automatically ignored.
 
-function createPendingCase({
+function isOtpMessage(content) {
+  if (!content) return false;
+
+  const normalized = content
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, " ");
+
+  if (!normalized) return false;
+
+  // Pure numeric OTP / verification code: 4-8 digits.
+  if (/^\d{4,8}$/.test(normalized)) {
+    return true;
+  }
+
+  // Pure alphanumeric OTP, e.g. AD5463K.
+  // Require both letters and digits to avoid filtering normal words.
+  if (
+    /^[a-z0-9]{5,12}$/.test(normalized) &&
+    /[a-z]/.test(normalized) &&
+    /\d/.test(normalized)
+  ) {
+    return true;
+  }
+
+  // OTP notification containing a clear OTP keyword.
+  const hasOtpKeyword =
+    /\b(otp|one[- ]time password|verification code|verify code|security code|authentication code)\b/i.test(
+      normalized
+    );
+
+  if (!hasOtpKeyword) {
+    return false;
+  }
+
+  // Numeric or alphanumeric code appearing in a short OTP message.
+  const hasCode =
+    /\b\d{4,8}\b/.test(normalized) ||
+    /\b[a-z0-9]{5,12}\b/i.test(normalized);
+
+  return hasCode;
+}
+
+// ============================================================
+// STORE UNANSWERED CLIENT MESSAGE
+// ============================================================
+//
+// IMPORTANT:
+// NO AI CALL happens here.
+//
+// Every substantive incoming client message is stored.
+// DeepSeek is called only at the 5:00 PM daily cutoff
+// for messages that are still unanswered.
+
+function createPendingMessage({
   messageId,
   conversationId,
   content,
   createdAt,
-  priority,
-  category,
-  confidence,
   attachments,
   contactName,
   contactPhone,
 }) {
-  const startTime =
-    normalizeCreatedAt(createdAt);
-
-  // Daily batch rule:
-  // Messages received from 5:01 PM on Day 1 through 4:59 PM
-  // on Day 2 are escalated at 5:00 PM on Day 2.
-  // A message received at or after 5:00 PM waits for the next day's cutoff.
+  const startTime = normalizeCreatedAt(createdAt);
   const deadline = calculateDailyEscalationDeadline(startTime);
 
-  const caseData = {
+  const messageData = {
     messageId,
     conversationId,
     content,
+    createdAt: startTime.toISOString(),
 
-    createdAt:
-      startTime.toISOString(),
-
-    priority,
-    category,
-    confidence,
-
-    attachments:
-      attachments || [],
+    attachments: attachments || [],
 
     contactName: contactName || "Unknown",
     contactPhone: contactPhone || "Unknown",
 
-    deadline:
-      deadline.toISOString(),
+    deadline: deadline.toISOString(),
 
     status: "pending",
-
+    classificationAttempted: false,
     escalationSent: false,
-
     escalationSentAt: null,
   };
 
-  pendingCases.set(
-    String(conversationId),
-    caseData
-  );
+  pendingMessages.set(String(messageId), messageData);
 
   console.log(
-    `[SLA] Pending case created | ` +
-    `conversation=${conversationId} | ` +
+    `[PENDING] Stored unanswered client message | ` +
     `message=${messageId} | ` +
-    `priority=${priority} | ` +
-    `client=${contactName || "Unknown"} | ` +
-    `phone=${contactPhone || "Unknown"} | ` +
+    `conversation=${conversationId} | ` +
+    `client="${messageData.contactName}" | ` +
+    `phone="${messageData.contactPhone}" | ` +
     `deadline=${deadline.toISOString()}`
   );
 
-  return caseData;
+  return messageData;
 }
 
 // ============================================================
-// RESOLVE SLA CASE
+// RESOLVE PENDING CLIENT MESSAGES
 // ============================================================
+//
+// A staff outgoing message resolves all earlier pending client
+// messages in the same conversation.
+//
+// This is intentionally based on MESSAGE ID + timestamp,
+// not one case per conversation, so multiple client messages
+// can remain tracked independently.
 
-function resolvePendingCase(
+function resolvePendingMessages(
   conversationId,
-  messageId
+  outgoingMessageId,
+  outgoingCreatedAt
 ) {
-  const key =
-    String(conversationId);
+  const responseTime = normalizeCreatedAt(outgoingCreatedAt);
+  let resolvedCount = 0;
 
-  const existingCase =
-    pendingCases.get(key);
+  for (const [messageId, pendingMessage] of pendingMessages.entries()) {
+    if (
+      String(pendingMessage.conversationId) !==
+      String(conversationId)
+    ) {
+      continue;
+    }
 
-  if (!existingCase) {
+    if (pendingMessage.status !== "pending") {
+      continue;
+    }
+
+    const clientMessageTime =
+      normalizeCreatedAt(pendingMessage.createdAt);
+
+    // Only resolve messages that existed before the staff response.
+    if (clientMessageTime.getTime() > responseTime.getTime()) {
+      continue;
+    }
+
+    pendingMessage.status = "responded";
+    pendingMessage.respondedAt = responseTime.toISOString();
+    pendingMessage.responseMessageId = outgoingMessageId;
+
+    resolvedCount += 1;
+
+    pendingMessages.delete(messageId);
+
     console.log(
-      `[SLA] No pending case found for conversation ${conversationId}`
+      `[PENDING] Message resolved by staff response | ` +
+      `clientMessage=${messageId} | ` +
+      `conversation=${conversationId} | ` +
+      `staffMessage=${outgoingMessageId}`
     );
-
-    return;
   }
 
-  existingCase.status =
-    "responded";
-
-  existingCase.respondedAt =
-    new Date().toISOString();
-
-  existingCase.responseMessageId =
-    messageId;
-
-  console.log(
-    `[SLA] Case resolved | ` +
-    `conversation=${conversationId} | ` +
-    `originalMessage=${existingCase.messageId} | ` +
-    `response=${messageId}`
-  );
-
-  pendingCases.delete(key);
+  if (resolvedCount === 0) {
+    console.log(
+      `[PENDING] No unresolved client messages to resolve | ` +
+      `conversation=${conversationId}`
+    );
+  } else {
+    console.log(
+      `[PENDING] Resolved ${resolvedCount} message(s) | ` +
+      `conversation=${conversationId}`
+    );
+  }
 }
 
 // ============================================================
-// CHECK PENDING CASES
+// CLASSIFY + ESCALATE ONLY AT DAILY CUTOFF
 // ============================================================
 
-async function checkPendingCases() {
-  const now =
-    new Date();
+async function checkPendingMessages() {
+  const now = new Date();
 
-  for (
-    const [
-      conversationId,
-      caseData,
-    ] of pendingCases.entries()
-  ) {
-    if (
-      caseData.status !==
-      "pending"
-    ) {
+  for (const [messageId, messageData] of pendingMessages.entries()) {
+    if (messageData.status !== "pending") {
       continue;
     }
 
-    if (
-      caseData.escalationSent
-    ) {
+    if (messageData.escalationSent) {
       continue;
     }
 
-    const deadline =
-      new Date(
-        caseData.deadline
-      );
+    const deadline = new Date(messageData.deadline);
 
-    if (
-      now >= deadline
-    ) {
+    if (now < deadline) {
+      continue;
+    }
+
+    console.log(
+      `[DAILY 5PM] Unanswered message due for AI review | ` +
+      `message=${messageId} | ` +
+      `conversation=${messageData.conversationId} | ` +
+      `received=${messageData.createdAt}`
+    );
+
+    // ----------------------------------------------------------
+    // AI CLASSIFICATION HAPPENS HERE — NOT AT MESSAGE RECEIPT
+    // ----------------------------------------------------------
+
+    let classification;
+
+    try {
       console.log(
-        `[DAILY] ESCALATION DUE | ` +
-        `conversation=${conversationId} | ` +
-        `message=${caseData.messageId}`
+        `[AI] Classifying at daily cutoff | ` +
+        `message=${messageId} | ` +
+        `content="${messageData.content || "(no text content)"}"`
       );
 
-      try {
-        await sendChatwootAlert(
-          caseData
-        );
+      classification =
+        await classifyMessage(messageData.content);
 
-        caseData.escalationSent =
-          true;
+      messageData.classificationAttempted = true;
+      messageData.priority = classification.priority;
+      messageData.category = classification.category;
+      messageData.confidence = classification.confidence;
+      messageData.reason = classification.reason;
 
-        caseData.escalationSentAt =
-          new Date().toISOString();
+      console.log(
+        `[AI] Daily classification | ` +
+        `message=${messageId} | ` +
+        `priority=${classification.priority} | ` +
+        `requires_action=${classification.requires_action} | ` +
+        `category=${classification.category} | ` +
+        `confidence=${classification.confidence}`
+      );
 
-        caseData.status =
-          "escalated";
+      console.log(
+        `[AI] Reason: ${classification.reason}`
+      );
+    } catch (error) {
+      console.error(
+        `[AI] Daily classification failed for message ${messageId}:`,
+        error.message
+      );
 
-        console.log(
-          `[DAILY] Escalation completed | ` +
-          `conversation=${conversationId}`
-        );
+      // Keep the message pending so the next checker run retries.
+      continue;
+    }
 
-        // Keep the case in memory
-        // so duplicate alerts are not sent.
-        pendingCases.set(
-          conversationId,
-          caseData
-        );
-      } catch (error) {
-        console.error(
-          `[CHATWOOT] Failed to send daily escalation:`,
-          error.message
-        );
+    // ----------------------------------------------------------
+    // NORMAL / NO ACTION
+    // ----------------------------------------------------------
 
-        // Keep case pending.
-        // The next 30-second check
-        // will retry.
-      }
+    if (
+      classification.priority === "NORMAL" ||
+      classification.requires_action !== true
+    ) {
+      messageData.status = "processed";
+
+      console.log(
+        `[DAILY 5PM] No escalation | ` +
+        `message=${messageId} | ` +
+        `priority=${classification.priority}`
+      );
+
+      pendingMessages.delete(messageId);
+      continue;
+    }
+
+    // ----------------------------------------------------------
+    // CRITICAL / IMPORTANT -> ESCALATE
+    // ----------------------------------------------------------
+
+    try {
+      await sendChatwootAlert({
+        ...messageData,
+        priority: classification.priority,
+        category: classification.category,
+        confidence: classification.confidence,
+      });
+
+      messageData.priority = classification.priority;
+      messageData.category = classification.category;
+      messageData.confidence = classification.confidence;
+      messageData.escalationSent = true;
+      messageData.escalationSentAt = new Date().toISOString();
+      messageData.status = "escalated";
+
+      console.log(
+        `[DAILY 5PM] Escalation completed | ` +
+        `message=${messageId} | ` +
+        `conversation=${messageData.conversationId} | ` +
+        `priority=${classification.priority}`
+      );
+
+      // Keep it in memory so the same message is never escalated twice.
+      pendingMessages.set(messageId, messageData);
+    } catch (error) {
+      console.error(
+        `[CHATWOOT] Failed to send daily escalation for message ${messageId}:`,
+        error.message
+      );
+
+      // Keep pending. The next 30-second checker run will retry.
     }
   }
 }
@@ -1141,9 +1262,10 @@ const contactPhone =
         messageType ===
         "outgoing"
       ) {
-        resolvePendingCase(
+        resolvePendingMessages(
           conversationId,
-          messageId
+          messageId,
+          createdAt
         );
 
         return;
@@ -1193,97 +1315,55 @@ const contactPhone =
 
       if (isConversationClosingMessage(content)) {
         console.log(
-          `[AI] Skipped greeting/closing message | ` +
+          `[FILTER] Ignoring greeting/closing message | ` +
           `message=${messageId} | content="${content}"`
         );
         return;
       }
 
       // --------------------------------------------------------
-      // AI CLASSIFICATION
+      // OTP / VERIFICATION CODE FILTER
       // --------------------------------------------------------
 
-      console.log(
-        `[AI] Classifying message ${messageId} | ` +
-        `content="${content || "(no text content)"}"`
-      );
-
-      let classification;
-
-      try {
-        classification =
-          await classifyMessage(
-            content
-          );
-
+      if (isOtpMessage(content)) {
         console.log(
-          `[AI] Classification | ` +
-          `priority=${classification.priority} | ` +
-          `requires_action=${classification.requires_action} | ` +
-          `category=${classification.category} | ` +
-          `confidence=${classification.confidence}`
+          `[FILTER] Ignoring OTP/verification-code message | ` +
+          `message=${messageId} | content="${content}"`
         );
-
-        console.log(
-          `[AI] Reason: ${classification.reason}`
-        );
-
-      } catch (error) {
-
-        console.error(
-          `[AI] Classification failed:`,
-          error.message
-        );
-
-        // Pilot safety behavior:
-        // If AI fails, DO NOT automatically
-        // create an SLA case.
         return;
       }
 
       // --------------------------------------------------------
-      // NORMAL / NO ACTION
+      // STORE MESSAGE — DO NOT CALL AI HERE
       // --------------------------------------------------------
+      //
+      // This is the key change:
+      //
+      // Incoming client message
+      //       ↓
+      // Store as pending
+      //       ↓
+      // Wait until 5:00 PM
+      //       ↓
+      // If still unanswered -> DeepSeek
+      //
+      // Therefore Rapid Router is NOT charged for every
+      // client message during the day.
 
-      if (
-        classification.priority ===
-          "NORMAL" ||
-        classification.requires_action !==
-          true
-      ) {
-        console.log(
-          `[SLA] No SLA created for message ${messageId}`
-        );
-
-        return;
-      }
-
-      // --------------------------------------------------------
-      // CRITICAL / IMPORTANT
-      // --------------------------------------------------------
-
-      createPendingCase({
+      createPendingMessage({
         messageId,
-
         conversationId,
-
         content,
-
         createdAt,
-
-        priority:
-          classification.priority,
-
-        category:
-          classification.category,
-
-        confidence:
-          classification.confidence,
-
         attachments,
         contactName,
         contactPhone,
       });
+
+      console.log(
+        `[PENDING] Waiting for staff response until ` +
+        `${formatDailyCutoff()} | message=${messageId}`
+      );
 
     } catch (error) {
 
@@ -1303,7 +1383,7 @@ const contactPhone =
 
 setInterval(() => {
 
-  checkPendingCases()
+  checkPendingMessages()
     .catch((error) => {
 
       console.error(
